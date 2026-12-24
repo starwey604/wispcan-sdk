@@ -1,0 +1,14 @@
+[build-system]
+requires = ["scikit-build-core>=0.11", "pybind11>=3.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "wispcan"
+version = "0.1.0"
+description = "WispCAN USB and SocketCAN host SDK"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+
+[tool.scikit-build]
+wheel.packages = ["python/wispcan"]
+cmake.args = ["-DWISPCAN_BUILD_TESTS=OFF", "-DWISPCAN_BUILD_EXAMPLES=OFF"]

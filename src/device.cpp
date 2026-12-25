@@ -8,7 +8,9 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
+#include <type_traits>
 namespace wispcan {
 using namespace std::chrono;
 namespace {
@@ -19,7 +21,11 @@ int64_t now_us() {
 } // namespace
 struct WispDevice::State {
   std::unique_ptr<IBackend> backend;
+  // Lock order: exchanges (exchange only), lifecycle, io or tx_mu, then mu.
+  // Exclusive lifecycle ownership excludes both endpoint paths.
+  std::shared_mutex lifecycle;
   std::recursive_mutex io;
+  std::mutex tx_mu;
   std::mutex mu, exchanges;
   std::condition_variable cv;
   std::deque<CanFrame> queue;
@@ -38,12 +44,64 @@ struct WispDevice::State {
   std::function<void(const TxAck &)> ack;
   std::function<void(const BusEvent &)> event;
   std::jthread worker;
+  // A synchronous OTA progress callback already owns lifecycle exclusively.
+  // Let it query the device, but never restart or close the backend mid-flash.
+  struct FlashCallback {
+    inline static thread_local FlashCallback *current{};
+    const State *device;
+    FlashCallback *previous{current};
+    explicit FlashCallback(const State *s) : device(s) { current = this; }
+    ~FlashCallback() { current = previous; }
+  };
+  bool in_flash_callback() const {
+    for (auto *c = FlashCallback::current; c; c = c->previous)
+      if (c->device == this)
+        return true;
+    return false;
+  }
+
+  inline static thread_local State *reader_device{};
+  using Shared = std::shared_lock<std::shared_mutex>;
+  using Exclusive = std::unique_lock<std::shared_mutex>;
+  template <class Lock> Lock lock_lifecycle() {
+    if (in_flash_callback()) {
+      if constexpr (std::is_same_v<Lock, Shared>)
+        return {}; // Borrow the enclosing OTA lock.
+      throw WispError("Cannot change lifecycle from OTA progress callback");
+    }
+    // stop/close can hold lifecycle while joining this reader. Never have a
+    // reader callback wait for a competing lifecycle transition.
+    if (reader_device == this) {
+      Lock lock(lifecycle, std::try_to_lock);
+      if (!lock)
+        throw WispError("Device busy during reader callback");
+      return lock;
+    }
+    return Lock(lifecycle);
+  }
+  std::lock_guard<std::mutex> lock_exchange() {
+    if (in_flash_callback())
+      throw WispError("CAN not started");
+    if (reader_device == this) {
+      // The current exchange may itself be waiting for lifecycle or for RX.
+      if (!exchanges.try_lock())
+        throw WispError("Exchange busy during reader callback");
+      return {exchanges, std::adopt_lock};
+    }
+    return std::lock_guard(exchanges);
+  }
+
+  void configure_locked(const BitrateConfig &);
+  void start_locked(CanMode);
+  void stop_locked();
+  void send_batch_locked(std::span<const CanFrame>, const SendBatchOptions &);
   WispExtClient &rpc() {
     if (!backend || !backend->control())
       throw WispError("No Wisp control interface");
     return *backend->control();
   }
   void reader(std::stop_token token) noexcept {
+    reader_device = this;
     try {
       while (!token.stop_requested()) {
         DecodedBatch b;
@@ -127,114 +185,137 @@ WispDevice::~WispDevice() {
   } catch (...) {
   }
 }
-void WispDevice::configure(const BitrateConfig &c) {
-  std::lock_guard g(s->io);
-  if (!s->backend || s->running)
+void WispDevice::State::configure_locked(const BitrateConfig &c) {
+  if (!backend || running)
     throw WispError("Configure a stopped device");
-  s->backend->configure(c);
-  s->config = c;
-  s->configured = true;
+  backend->configure(c);
+  config = c;
+  configured = true;
 }
-void WispDevice::start() {
-  std::lock_guard g(s->io);
-  auto &c = s->config;
-  start(CanMode(c.fd | (c.loopback << 1) | (c.listen_only << 2)));
-}
-void WispDevice::start(CanMode m) {
-  std::lock_guard g(s->io);
-  if (!s->backend || s->running)
+void WispDevice::State::start_locked(CanMode m) {
+  if (!backend || running)
     throw WispError("Device closed or already started");
-  if (!s->configured)
-    configure(s->config);
-  if (bool(uint32_t(m) & 1) != s->config.fd)
+  if (!configured)
+    configure_locked(config);
+  if (bool(uint32_t(m) & 1) != config.fd)
     throw WispError("FD mode must agree with configured timing");
-  s->backend->start(s->config, m);
+  backend->start(config, m);
   {
-    std::lock_guard l(s->mu);
-    s->running = true;
-    s->queue.clear();
-    s->failure = {};
-    s->seq.reset();
+    std::lock_guard l(mu);
+    running = true;
+    queue.clear();
+    failure = {};
+    seq.reset();
   }
   try {
-    s->worker = std::jthread([this](std::stop_token t) { s->reader(t); });
+    worker = std::jthread([this](std::stop_token t) { reader(t); });
   } catch (...) {
-    stop();
+    stop_locked();
     throw;
   }
 }
-void WispDevice::stop() {
-  std::lock_guard g(s->io);
-  if (!s->running) {
-    if (s->backend && s->backend->control())
-      s->backend->stop();
+void WispDevice::State::stop_locked() {
+  if (!running) {
+    if (backend && backend->control())
+      backend->stop();
     return;
   }
-  if (s->worker.get_id() == std::this_thread::get_id())
+  if (worker.get_id() == std::this_thread::get_id())
     throw WispError("Cannot stop on reader thread");
-  if (s->worker.joinable()) {
-    s->worker.request_stop();
-    s->worker.join();
+  if (worker.joinable()) {
+    worker.request_stop();
+    worker.join();
   }
   {
-    std::lock_guard l(s->mu);
-    s->running = false;
-    s->replies = nullptr;
+    std::lock_guard l(mu);
+    running = false;
+    replies = nullptr;
   }
-  s->cv.notify_all();
-  s->backend->stop();
+  cv.notify_all();
+  backend->stop();
+}
+void WispDevice::State::send_batch_locked(
+    std::span<const CanFrame> f, const SendBatchOptions &o) {
+  if (!running)
+    throw WispError("CAN not started");
+  {
+    std::lock_guard l(mu);
+    if (failure)
+      std::rethrow_exception(failure);
+  }
+  if (o.expect_rx > 63)
+    throw WispError("expect_rx exceeds 63");
+  backend->send_batch(f, o, stream.max_batch_bytes);
+}
+void WispDevice::configure(const BitrateConfig &c) {
+  auto lock = s->lock_lifecycle<State::Exclusive>();
+  s->configure_locked(c);
+}
+void WispDevice::start() {
+  auto lock = s->lock_lifecycle<State::Exclusive>();
+  auto &c = s->config;
+  s->start_locked(CanMode(c.fd | (c.loopback << 1) | (c.listen_only << 2)));
+}
+void WispDevice::start(CanMode m) {
+  auto lock = s->lock_lifecycle<State::Exclusive>();
+  s->start_locked(m);
+}
+void WispDevice::stop() {
+  auto lock = s->lock_lifecycle<State::Exclusive>();
+  s->stop_locked();
 }
 void WispDevice::close() {
-  std::lock_guard g(s->io);
+  auto lock = s->lock_lifecycle<State::Exclusive>();
   if (s->running)
-    stop();
+    s->stop_locked();
   s->backend.reset();
 }
 void WispDevice::send(const CanFrame &f) { send_batch({&f, 1}); }
 void WispDevice::send_batch(std::span<const CanFrame> f,
                             const SendBatchOptions &o) {
-  std::lock_guard g(s->io);
-  if (!s->running)
-    throw WispError("CAN not started");
-  {
-    std::lock_guard l(s->mu);
-    if (s->failure)
-      std::rethrow_exception(s->failure);
-  }
-  if (o.expect_rx > 63)
-    throw WispError("expect_rx exceeds 63");
-  s->backend->send_batch(f, o, s->stream.max_batch_bytes);
+  auto lock = s->lock_lifecycle<State::Shared>();
+  std::lock_guard tx(s->tx_mu);
+  s->send_batch_locked(f, o);
 }
 std::vector<CanFrame> WispDevice::exchange(std::span<const CanFrame> f,
                                            uint8_t n, uint32_t us) {
-  std::lock_guard tx(s->exchanges);
+  auto exchange = s->lock_exchange();
   if (n > 63 || f.empty())
     throw WispError("Invalid exchange");
   std::vector<CanFrame> result;
   result.reserve(n);
-  std::unique_lock io(s->io);
-  auto deadline = steady_clock::now() + microseconds(us);
+  steady_clock::time_point deadline;
   {
-    std::lock_guard g(s->mu);
-    s->replies = &result;
-    s->wanted = n;
-    s->reply_deadline = deadline;
+    auto lock = s->lock_lifecycle<State::Shared>();
+    std::lock_guard tx(s->tx_mu);
+    deadline = steady_clock::now() + microseconds(us);
+    {
+      std::lock_guard g(s->mu);
+      s->replies = &result;
+      s->wanted = n;
+      s->reply_deadline = deadline;
+    }
+    try {
+      s->send_batch_locked(f, {n, us, false});
+    } catch (...) {
+      // Disarm before another sender can put new replies on the wire.
+      std::lock_guard g(s->mu);
+      s->replies = nullptr;
+      throw;
+    }
   }
+  std::unique_lock g(s->mu);
   try {
-    send_batch(f, {n, us, false});
-    io.unlock();
-    std::unique_lock g(s->mu);
     s->cv.wait_until(g, deadline, [&] {
       return result.size() == n || !s->replies || s->failure;
     });
-    s->replies = nullptr;
-    if (s->failure)
-      std::rethrow_exception(s->failure);
   } catch (...) {
-    std::lock_guard g(s->mu);
     s->replies = nullptr;
     throw;
   }
+  s->replies = nullptr;
+  if (s->failure)
+    std::rethrow_exception(s->failure);
   return result;
 }
 std::vector<CanFrame> WispDevice::receive_batch(size_t max, uint32_t us) {
@@ -274,28 +355,34 @@ DeviceStats WispDevice::stats() const {
   return s->stats;
 }
 void WispDevice::reset_stats() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   s->rpc().can_control({0, WISP_CAN_CTRL_RESET_STATS});
   std::lock_guard l(s->mu);
   s->stats = {};
 }
 void WispDevice::recover() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   s->rpc().can_control({0, WISP_CAN_CTRL_RECOVER});
 }
 void WispDevice::abort_tx() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   s->rpc().can_control({0, WISP_CAN_CTRL_ABORT_TX});
 }
 Capabilities WispDevice::capabilities() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   return std::bit_cast<Capabilities>(s->rpc().get_capabilities());
 }
 LinkDiag WispDevice::link_diag() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   return std::bit_cast<LinkDiag>(s->rpc().get_link_diag());
 }
 DeviceInfo WispDevice::device_info() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   auto d = s->rpc().get_device_info();
   return {{d.uid.data, d.uid.data + d.uid.length},
@@ -307,10 +394,12 @@ DeviceInfo WispDevice::device_info() {
           d.has_alias ? std::string(d.alias.data, d.alias.length) : ""};
 }
 std::vector<uint8_t> WispDevice::echo(std::span<const uint8_t> b) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   return s->rpc().echo(b);
 }
 void WispDevice::identify(uint16_t ms) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   device_control_request_t r{};
   r.has_identify_ms = true;
@@ -318,6 +407,7 @@ void WispDevice::identify(uint16_t ms) {
   s->rpc().device_control(r);
 }
 void WispDevice::set_alias(const std::string &a) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   device_control_request_t r{};
   if (a.find('\0') != a.npos ||
@@ -326,6 +416,7 @@ void WispDevice::set_alias(const std::string &a) {
   s->rpc().device_control(r);
 }
 void WispDevice::set_stream_config(const StreamConfig &c) {
+  auto lock = s->lock_lifecycle<State::Exclusive>();
   std::lock_guard g(s->io);
   s->rpc().stream_set_config({c.flush_us, c.max_batch_bytes, c.default_tx_echo,
                               c.watchdog_ms, c.fifo1_flush_us});
@@ -345,10 +436,12 @@ TimedClockSync read_clock(WispExtClient &rpc) {
 }
 } // namespace
 ClockSyncSample WispDevice::get_clock_sync() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   return read_clock(s->rpc()).sample;
 }
 ClockEstimator WispDevice::sync_clock(unsigned n) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   struct Sample {
     uint64_t device_us;
     int64_t host_us, rtt_us;
@@ -417,6 +510,7 @@ void write_rules(WispExtClient &rpc, bool ext, uint8_t off,
 }
 } // namespace
 void WispDevice::set_filters(const FilterTable &t) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   validate_rules(false, 0, t.standard);
   validate_rules(true, 0, t.extended);
@@ -429,12 +523,14 @@ void WispDevice::set_filters(const FilterTable &t) {
 }
 void WispDevice::update_filter_range(bool ext, uint8_t off,
                                      std::span<const FilterRule> r) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   validate_rules(ext, off, r);
   auto flags = s->rpc().filter_get({0, ext, 0, 0}).gfc_flags;
   write_rules(s->rpc(), ext, off, r, flags, false);
 }
 FilterTable WispDevice::get_filters() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   FilterTable t;
   for (bool ext : {false, true}) {
@@ -458,6 +554,7 @@ FilterTable WispDevice::get_filters() {
   return t;
 }
 void WispDevice::configure_slot(const SlotConfig &c) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   auto &f = c.frame;
   if (!valid_tx(f))
@@ -478,6 +575,7 @@ void WispDevice::configure_slot(const SlotConfig &c) {
   s->rpc().sched_set(r);
 }
 SlotStatus WispDevice::get_slot(uint8_t slot) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   auto v = s->rpc().sched_get(slot);
   auto &r = v.cfg;
@@ -499,23 +597,25 @@ SlotStatus WispDevice::get_slot(uint8_t slot) {
   return {c, v.tx_ok, v.tx_err};
 }
 void WispDevice::control_slots(SchedAction a, uint8_t mask) {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   s->rpc().sched_ctrl(sched_action_t(a), mask);
 }
 OtaInfo WispDevice::ota_info() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   return std::bit_cast<OtaInfo>(s->rpc().ota_info());
 }
 void WispDevice::ota_flash(std::span<const uint8_t> image, bool permanent,
                            std::function<void(OtaProgress)> cb) {
-  std::lock_guard g(s->io);
+  auto lock = s->lock_lifecycle<State::Exclusive>();
   if (s->running)
     throw WispError("Stop CAN before flashing");
-  auto info = ota_info();
+  auto &rpc = s->rpc();
+  auto info = rpc.ota_info();
   if (!parse_mcuboot_image(image) || image.size() > info.max_image_bytes ||
       !info.max_chunk_bytes)
     throw WispError("Invalid MCUboot image or slot size");
-  auto &rpc = s->rpc();
   rpc.ota_begin(uint32_t(image.size()), crc32_ieee(image));
   uint32_t seq = 0;
   try {
@@ -524,8 +624,10 @@ void WispDevice::ota_flash(std::span<const uint8_t> image, bool permanent,
           {image.size() - pos, size_t(info.max_chunk_bytes), size_t(192)});
       rpc.ota_write(seq++, image.subspan(pos, n));
       pos += n;
-      if (cb)
+      if (cb) {
+        State::FlashCallback callback(s.get());
         cb({uint32_t(pos), uint32_t(image.size())});
+      }
     }
     rpc.ota_finish(permanent);
   } catch (...) {
@@ -537,10 +639,12 @@ void WispDevice::ota_flash(std::span<const uint8_t> image, bool permanent,
   }
 }
 void WispDevice::ota_confirm() {
+  auto lock = s->lock_lifecycle<State::Shared>();
   std::lock_guard g(s->io);
   s->rpc().ota_confirm();
 }
 void WispDevice::reboot() {
+  auto lock = s->lock_lifecycle<State::Exclusive>();
   std::lock_guard g(s->io);
   s->rpc().reboot();
 }

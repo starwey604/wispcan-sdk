@@ -6,7 +6,8 @@
 
 namespace wispcan {
 class WispExtClient;
-// A reader must return within timeout_ms. send_batch and read run concurrently.
+// A reader must return within timeout_ms. read, send_batch and control RPCs
+// may run concurrently; calls on each individual path are serialized.
 class IBackend {
 public:
   virtual ~IBackend() = default;
@@ -63,6 +64,8 @@ public:
   SlotStatus get_slot(uint8_t slot);
   void control_slots(SchedAction, uint8_t mask);
   OtaInfo ota_info();
+  // Progress runs synchronously; it may query this device, but cannot change
+  // its lifecycle or wait for another thread to perform device I/O.
   void ota_flash(std::span<const uint8_t> image, bool permanent = false,
                  std::function<void(OtaProgress)> progress = {});
   void ota_confirm();

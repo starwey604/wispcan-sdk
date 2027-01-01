@@ -3,6 +3,7 @@
 #include "wisp_ext_client.h"
 #include "wispcan/ota_image.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -44,7 +45,14 @@ struct WispDevice::State {
   std::function<void(const CanFrame &)> rx;
   std::function<void(const TxAck &)> ack;
   std::function<void(const BusEvent &)> event;
-  std::jthread worker;
+  std::atomic<bool> stop_requested{};
+  std::thread worker;
+  ~State() {
+    if (worker.joinable()) {
+      stop_requested.store(true, std::memory_order_relaxed);
+      worker.join();
+    }
+  }
   // A synchronous OTA progress callback already owns lifecycle exclusively.
   // Let it query the device, but never restart or close the backend mid-flash.
   struct FlashCallback {
@@ -101,10 +109,10 @@ struct WispDevice::State {
       throw WispError("No Wisp control interface");
     return *backend->control();
   }
-  void reader(std::stop_token token) noexcept {
+  void reader() noexcept {
     reader_device = this;
     try {
-      while (!token.stop_requested()) {
+      while (!stop_requested.load(std::memory_order_relaxed)) {
         DecodedBatch b;
         if (!backend->read(b, 10))
           continue;
@@ -209,7 +217,8 @@ void WispDevice::State::start_locked(CanMode m) {
     seq.reset();
   }
   try {
-    worker = std::jthread([this](std::stop_token t) { reader(t); });
+    stop_requested.store(false, std::memory_order_relaxed);
+    worker = std::thread([this] { reader(); });
   } catch (...) {
     stop_locked();
     throw;
@@ -224,7 +233,7 @@ void WispDevice::State::stop_locked() {
   if (worker.get_id() == std::this_thread::get_id())
     throw WispError("Cannot stop on reader thread");
   if (worker.joinable()) {
-    worker.request_stop();
+    stop_requested.store(true, std::memory_order_relaxed);
     worker.join();
   }
   {
